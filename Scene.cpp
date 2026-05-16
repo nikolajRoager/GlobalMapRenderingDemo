@@ -94,7 +94,8 @@ mapBounds_()//For some reason the compiler complained that mapBounds was uniniti
     textureManager_.launchTextureLoading(textureRequests, assetsPath(),loadingPool);
 
     //While the threadpools are loading in the background, load other stuff
-
+    prevScreenWidth_ = screenWidth;
+    prevScreenHeight_ = screenHeight;
     //Lambert conical conformal projection class, handles basic map math
     projection_=LCCProjection (
         /*lambda0*/ 0.0,
@@ -207,6 +208,14 @@ mapBounds_()//For some reason the compiler complained that mapBounds was uniniti
     currentGameTime_ = std::chrono::sys_days{std::chrono::year{2012} / 1 / 1};
     timewarpFactor_ = 10800; //1 month per 4 minute, roughly 1 day per 8 seconds
     firstUpdate_ = true;
+    recalcDayNightCells(screenWidth,screenHeight);
+
+    // Create once:
+    nightTex_ = SDL_CreateTexture(renderer,
+        SDL_PIXELFORMAT_RGBA8888,
+        SDL_TEXTUREACCESS_STREAMING,
+        dayNightCellWidth_, dayNightCellHeight_);
+    SDL_SetTextureBlendMode(nightTex_, SDL_BLENDMODE_BLEND);
 
     //==Finally let the loading of images finish with a loading bar (might not be needed)==
 
@@ -281,6 +290,9 @@ Scene::~Scene() {
         //Triggers destructor, which waits for all threads to finish
         dynamicChunkLoaderPool_=nullptr;
     }
+    if (nightTex_!=nullptr) {
+        SDL_DestroyTexture(nightTex_);
+    }
     //The destructor of unique_ptr calls the destructor of the threadpool and chunks at the end of this destructor
 }
 
@@ -302,6 +314,7 @@ void Scene::update(SDL_Renderer *renderer, int screenWidth, int screenHeight, co
 
     currentGameTime_ += gameDt;
 
+    bool moved = false;
     //Map controls
     if (userInputs.scroll!=0) {
         zoomLevel_+=userInputs.scroll;
@@ -317,6 +330,7 @@ void Scene::update(SDL_Renderer *renderer, int screenWidth, int screenHeight, co
         //That way oldMouseMapX_ , oldMouseMapY_ is held constant
         mapTopLeftX_=userInputs.mouseXPx- oldMouseMapX_*scale_;
         mapTopLeftY_=userInputs.mouseYPx- oldMouseMapY_*scale_;
+        moved = true;
     }
     if (userInputs.leftMouseDown && !userInputs.prevLeftMouseDown) {
         //This should remain unchanged when we move the mouse or scale
@@ -327,7 +341,34 @@ void Scene::update(SDL_Renderer *renderer, int screenWidth, int screenHeight, co
         //That way oldMouseMapX_ , oldMouseMapY_ is held constant
         mapTopLeftX_=userInputs.mouseXPx- oldMouseMapX_*scale_;
         mapTopLeftY_=userInputs.mouseYPx- oldMouseMapY_*scale_;
+        moved = true;
     }
+
+    if (prevScreenWidth_!=screenWidth || prevScreenHeight_!=screenHeight) {
+        //Redo night texture
+        if (nightTex_!=nullptr) {
+            SDL_DestroyTexture(nightTex_);
+        }
+
+        //Recalculate sunlight
+        recalcDayNightCells(screenWidth,screenHeight);
+        nightTex_ = SDL_CreateTexture(renderer,
+            SDL_PIXELFORMAT_RGBA8888,
+            SDL_TEXTUREACCESS_STREAMING,
+            dayNightCellWidth_, dayNightCellHeight_);
+        SDL_SetTextureBlendMode(nightTex_, SDL_BLENDMODE_BLEND);
+        prevScreenWidth_=screenWidth;
+        prevScreenHeight_=screenHeight;
+    }
+    else if (moved) {
+        recalcDayNightCells(screenWidth,screenHeight);
+    }
+
+    //Either way, update night texture
+    if (dayNightVisible_)
+        updateNightTexture();
+
+
     //Update which tiles are in view
     for (auto &chunk: mapChunks_) {
         chunk->update(static_cast<int>(mapTopLeftX_), screenWidth, static_cast<int>(mapTopLeftY_) , screenHeight, scale_, renderer);
@@ -406,22 +447,11 @@ void Scene::render(SDL_Renderer *renderer, int screenWidth, int screenHeight, co
             }
         }
 
-    //Draw black lines across the part of the screen which is in night
-    glm::dvec3 sunVector = getSunDirection(currentGameTime_);
-
-    if (dayNightVisible_)
-        for (int x = 0; x < screenWidth; x+=8) {
-            for (int y = 0; y < screenHeight; y+=8) {
-                std::pair<double,double> longLat;
-                if (screenPixelToLonLat(x,y,longLat)) {
-                    glm::dvec3 pointUnitVector = geoCoordinateToCartCoordinate(longLat.first,longLat.second);
-                    if (!isInDaylight(pointUnitVector,sunVector)) {
-                        SDL_SetRenderDrawColor(renderer,0,0,0,255);
-                        SDL_RenderDrawLine(renderer,x,y,x+16,y+16);
-                    }
-                }
-            }
-        }
+    //If the flag to render day night is set to true
+    if (dayNightVisible_) {
+        SDL_Rect dst = {0, 0, screenWidth, screenHeight};
+        SDL_RenderCopy(renderer, nightTex_, nullptr, &dst);
+    }
 
     //The compass will be rendered here
     int compassX = compassTexture_->getWidth()/2;
@@ -554,6 +584,7 @@ void Scene::render(SDL_Renderer *renderer, int screenWidth, int screenHeight, co
 }
 
 //AI generated ... but I manually corrected the constants to make it fit observed data
+//This is only an approximation, good enough for games and demos
 glm::dvec3 Scene::getSunDirection(std::chrono::sys_time<std::chrono::milliseconds> time) {
     using namespace std::chrono;
 
@@ -612,7 +643,42 @@ glm::dvec3 Scene::geoCoordinateToCartCoordinate(double longitude, double latitud
         sinLat};
 }
 
-bool Scene::isInDaylight(glm::dvec3 cartesian, glm::dvec3 sunDirection) {
-    const double dot = glm::dot(cartesian, sunDirection);
-    return dot >= 0.0;
+//Heavy trigonometry operations, should only be called when needed
+void Scene::recalcDayNightCells(int screenWidth, int screenHeight) {
+    dayNightCellWidth_=screenWidth/8;
+    dayNightCellHeight_=screenHeight/8;
+    dayNightCells_.resize(dayNightCellWidth_*dayNightCellHeight_);
+
+    for (int gy = 0; gy < dayNightCellHeight_; gy++) {
+        for (int gx = 0; gx < dayNightCellWidth_; gx++) {
+            std::pair<double,double> ll;
+            bool valid = screenPixelToLonLat(gx*8, gy*8, ll);
+            dayNightCells_[gy * dayNightCellWidth_+ gx].valid_=valid;
+            if (valid) {
+                dayNightCells_[gy * dayNightCellWidth_+ gx].location_=geoCoordinateToCartCoordinate(ll.first,ll.second);
+            }
+        }
+    }
+}
+
+void Scene::updateNightTexture() {
+    std::vector<uint32_t> pixels(dayNightCellWidth_*dayNightCellHeight_);
+    //Get the sun vector from the current date and time
+    glm::dvec3 sunVector = getSunDirection(currentGameTime_);
+    for (int i = 0; i < dayNightCells_.size(); i++)
+    {
+        auto& cell = dayNightCells_[i];
+        if (cell.valid_) {
+            double d = glm::dot(dayNightCells_[i].location_, sunVector);
+            double alpha = std::clamp(-d * 4.0, 0.0, 1.0); // twilight band
+            pixels[i] = (uint32_t)(alpha * 180) << 0 | 0x000000'00;
+        }
+        else
+            pixels[i] = 0x00000000; // fully transparent
+    }
+
+    void* texPixels; int pitch;
+    SDL_LockTexture(nightTex_, nullptr, &texPixels, &pitch);
+    memcpy(texPixels, pixels.data(), pixels.size() * sizeof(uint32_t));
+    SDL_UnlockTexture(nightTex_);
 }

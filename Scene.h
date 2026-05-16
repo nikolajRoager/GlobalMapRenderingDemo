@@ -48,10 +48,6 @@ private:
     ///@return Normalized position from center of sphere to location
     static glm::dvec3 geoCoordinateToCartCoordinate(double longitude, double latitude);
 
-    ///Is this point in daylight?
-    ///@param cartesian The point as a cartesian unit vector
-    ///@param sunDirection The sun direction in the same coordinate system
-    static bool isInDaylight(glm::dvec3 cartesian, glm::dvec3 sunDirection);
 
     std::vector<std::unique_ptr<Chunk>> mapChunks_;
     std::vector<CityMarker> cityMarkers_;
@@ -103,6 +99,22 @@ private:
     std::shared_ptr<buttonControl> toggleDayNightVisibilityButton_;
     bool dayNightVisible_=true;
     bool citiesVisible_=false;
+    int prevScreenWidth_;
+    int prevScreenHeight_;
+    struct DayNightCell {
+        glm::dvec3 location_;
+        bool valid_;
+        DayNightCell(glm::dvec3 loc, bool valid): location_(loc), valid_(valid) {}
+        DayNightCell(): location_(0), valid_(false) {}
+    };
+    std::vector<DayNightCell> dayNightCells_;
+    int dayNightCellWidth_=0;
+    int dayNightCellHeight_=0;
+    SDL_Texture* nightTex_=nullptr;
+
+    ///Heavy trigonometry operations, should only be called when needed
+    void recalcDayNightCells(int screenWidth, int screenHeight);
+    void updateNightTexture();
 
 
     //For calender rendering
